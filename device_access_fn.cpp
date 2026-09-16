@@ -2010,6 +2010,382 @@ bool writeCoverCommand(const Resource *r, const ResourceItem *item, deCONZ::ApsC
 
 
 
+/*
+    ubisys J1 / J1-R window covering calibration
+
+    http://www.ubisys.de/downloads/ubisys-j1-technical-reference.pdf
+    page 18, chapter 7.2.5.1. Calibration
+
+    Step 1
+       In order to calibrate the device, first choose the appropriate device type.
+       0 = Roller Shade Lift only, ..., 6 = Shutter Tilt only, ..., 8 Tilt Blind Lift & Tilt
+       Write attribute 0x10F2:0x0000 ("WindowCoveringType") accordingly.
+    Step 2
+       Prepare calibration by setting these values:
+       Write attribute 0x10F2:0x0010 ("InstalledOpenLimitLift") as 0x0000 = 0cm.
+       Write attribute 0x10F2:0x0011 ("InstalledClosedLimitLift") as 0x00F0 = 240cm.
+       Write attribute 0x10F2:0x0012 ("InstalledOpenLimitTilt") as 0x0000 = 0°.
+       Write attribute 0x10F2:0x0013 ("InstalledClosedLimitTilt") as 0x0384 = 90.0°.
+       Write attribute 0x10F2:0x1001 ("LiftToTiltTransitionSteps") as 0xFFFF = invalid.
+       Write attribute 0x10F2:0x1002 ("TotalSteps") as 0xFFFF = invalid.
+       Write attribute 0x10F2:0x1003 ("LiftToTiltTransitionSteps2") as 0xFFFF = invalid.
+       Write attribute 0x10F2:0x1004 ("TotalSteps2") as 0xFFFF = invalid
+    Step 3
+       Enter calibration mode:
+       Write attribute 0x0017 ("Mode") as 0x02.
+    Step 4
+       Send the "move down" command and "stop" after a few centimeters.
+    Step 5
+       Send the "move up" command. When the device reaches its top position,
+       J1 will recognize the upper bound.
+    Step 6
+       After J1 has reached the top position and the motor has stopped, send the "move down" command.
+    Step 7
+       After J1 has reached the lower bound and the motor has stopped, send the "move up" command.
+       J1 will search for the upper bound. Once the top position is reached,
+       calibration of the total steps in both directions is complete.
+    Step 8
+       In case of a tilt blind set attribute 0x10F2:0x1001 and 0x10F2:0x1003 to the time it takes for a lift-to tilt
+       transition (down) or a tilt-to-lift transition (up), respectively. Otherwise proceed with the next step.
+    Step 9
+       To leave calibration mode, clear bit #1 in the Mode attribute, e.g. write attribute 0x0017 as 0x00.
+
+    Implementation notes
+
+    - Step 1 and 2 are sent as one manufacturer specific write attributes command (J1StepPrepare).
+    - Step 4 sends no "stop", "move up" 2 seconds after "move down" reverses the motor (as the legacy code did).
+    - Step 8 (tilt transition steps) is not handled, these can be set via config/ubisys_j1_lifttotilttransitionsteps(2).
+    - All frames are sent via writeZclCommand() with crafted parameters. ZCL_SendCommand() doesn't use APS acknowledged
+      transmission, a lost frame advances the step anyway. A lost preparation frame results in a failed
+      verification of config/windowcoveringtype and a StateChange timeout.
+    - Motor stop is detected via the state/operationalstatus item which must be on the same sub-device
+      as config/windowcoveringtype, so that its attribute reports tick the StateChange.
+ */
+#define UBISYS_J1_MFR_CODE                "0x10F2"
+#define UBISYS_J1_CMD_WRITE_ATTRIBUTES    "0x02"
+#define UBISYS_J1_CMD_MOVE_UP             "0x00"
+#define UBISYS_J1_CMD_MOVE_DOWN           "0x01"
+#define UBISYS_J1_FC_WRITE                "0x10" // profile wide, client to server, disable default response
+#define UBISYS_J1_FC_WRITE_MFR            "0x14" // as above + manufacturer specific
+#define UBISYS_J1_TABLE_SIZE              4
+#define UBISYS_J1_CTX_STALE_MS            (15 * 60 * 1000) // well above the DDF change.timeout
+#define UBISYS_J1_MOTOR_MIN_MS            4000             // time for the motor to start and report
+#define UBISYS_J1_NO_REPORT_FALLBACK_MS   30000            // legacy timing if no OperationalStatus report arrives
+#define UBISYS_J1_DEFAULT_CHANGE_TIMEOUT  180              // seconds, StateChange default
+
+enum J1CalibrationStep : uint8_t
+{
+    J1StepCleanup = 0,          //! Mode = 0x00, clears calibration mode of an aborted run
+    J1StepPrepare = 1,          //! type + limits (manufacturer specific)
+    J1StepEnterCalibration = 2, //! Mode = 0x02
+    J1StepMoveDown = 3,         //! move down a bit
+    J1StepMoveUp = 4,           //! reverse, search upper bound
+    J1StepSearchLowerBound = 5, //! motor stopped at top, move down
+    J1StepSearchUpperBound = 6, //! motor stopped at bottom, move up
+    J1StepLeaveCalibration = 7, //! motor stopped at top, Mode = 0x00
+    J1StepDone = 8              //! waits until the StateChange has verified or timed out
+};
+
+struct UbisysJ1CalibrationCtx
+{
+    uint64_t extAddr = 0; //! 0 = free entry
+    uint8_t step = J1StepCleanup;
+    uint8_t coveringType = 0;
+    deCONZ::SteadyTimeRef stepStart; //! for elapsed time checks
+    QDateTime stepStartWall; //! compared with ResourceItem::lastSet()
+};
+
+static std::array<UbisysJ1CalibrationCtx, UBISYS_J1_TABLE_SIZE> _DA_J1CalibrationTable;
+
+/*! Moves \p ctx to \p step and restarts the step timers. */
+static void J1SetStep(UbisysJ1CalibrationCtx *ctx, uint8_t step)
+{
+    DBG_Printf(DBG_DDF, "ubisys J1 calibration 0x%016llX: step %u --> %u\n", (unsigned long long)ctx->extAddr, ctx->step, step);
+
+    ctx->step = step;
+    ctx->stepStart = deCONZ::steadyTimeRef();
+    ctx->stepStartWall = QDateTime::currentDateTime();
+}
+
+/*! Starts a new calibration run in \p ctx for \p extAddr. */
+static void J1StartContext(UbisysJ1CalibrationCtx *ctx, uint64_t extAddr)
+{
+    *ctx = {};
+    ctx->extAddr = extAddr;
+    J1SetStep(ctx, J1StepCleanup);
+}
+
+/*! Returns the calibration context of \p extAddr, a new one is started if none exists.
+
+    Entries which didn't progress for UBISYS_J1_CTX_STALE_MS belong to a failed StateChange
+    and are restarted or reused.
+
+    \returns nullptr if the table is full.
+ */
+static UbisysJ1CalibrationCtx *J1GetContext(uint64_t extAddr)
+{
+    const auto now = deCONZ::steadyTimeRef();
+    UbisysJ1CalibrationCtx *freeCtx = nullptr;
+
+    for (auto &ctx : _DA_J1CalibrationTable)
+    {
+        const bool stale = ctx.extAddr != 0 && (now - ctx.stepStart).val > UBISYS_J1_CTX_STALE_MS;
+
+        if (ctx.extAddr == extAddr)
+        {
+            if (stale)
+            {
+                J1StartContext(&ctx, extAddr);
+            }
+            return &ctx;
+        }
+
+        if (!freeCtx && (ctx.extAddr == 0 || stale))
+        {
+            freeCtx = &ctx;
+        }
+    }
+
+    if (!freeCtx)
+    {
+        DBG_Printf(DBG_ERROR, "ubisys J1 calibration 0x%016llX: too many calibrations in progress\n", (unsigned long long)extAddr);
+        return nullptr;
+    }
+
+    J1StartContext(freeCtx, extAddr);
+    return freeCtx;
+}
+
+/*! Sends a command to the window covering cluster by crafting parameters for writeZclCommand().
+
+    \param writeParameters - DDF write parameters, "ep" is forwarded (default 1) since \p r is the switch
+                             sub-device (endpoint 0x02) while the window covering server is on endpoint 0x01
+    \param cmd - ZCL command id, UBISYS_J1_CMD_*
+    \param fc - ZCL frame control, UBISYS_J1_FC_* or nullptr for a cluster specific command,
+                must include manufacturer specific bit 0x04 when \p mf is set
+    \param mf - manufacturer code or nullptr
+    \param payloadHex - ZCL payload as hex string, empty for no payload
+    \returns true if the request was enqueued.
+ */
+static bool J1SendZclCommandWrapper(const Resource *r, const ResourceItem *item, deCONZ::ApsController *apsCtrl, const QVariant &writeParameters,
+                       const char *cmd, const char *fc, const char *mf, const QString &payloadHex)
+{
+    QVariantMap params;
+    params[QLatin1String("ep")] = writeParameters.toMap().value(QLatin1String("ep"), 1);
+    params[QLatin1String("cl")] = QLatin1String("0x0102");
+    params[QLatin1String("cmd")] = QLatin1String(cmd);
+
+    if (fc)
+    {
+        params[QLatin1String("fc")] = QLatin1String(fc);
+    }
+
+    if (mf)
+    {
+        params[QLatin1String("mf")] = QLatin1String(mf);
+    }
+
+    if (!payloadHex.isEmpty())
+    {
+        params[QLatin1String("eval")] = QString(QLatin1String("'%1'")).arg(payloadHex); // JS string literal
+    }
+
+    return writeZclCommand(r, item, apsCtrl, params);
+}
+
+/*! Checks if the motor has stopped after the command of the current step.
+
+    - At least \p minStepMs must have elapsed since the step started.
+    - A state/operationalstatus report received after the step started must be 0.
+    - While the last received value is non-zero, the motor is running (no timeout, the J1
+      only reports on change, a long travel doesn't produce intermediate reports).
+    - If no report was received at all, fall back to the legacy timing.
+ */
+static bool J1MotorStopped(const Resource *r, const UbisysJ1CalibrationCtx &ctx, int64_t minStepMs)
+{
+    const auto elapsed = deCONZ::steadyTimeRef() - ctx.stepStart;
+
+    if (elapsed.val < minStepMs)
+    {
+        return false;
+    }
+
+    const ResourceItem *opStatus = r->item(RStateOperationalStatus);
+
+    if (opStatus && opStatus->lastSet().isValid() && opStatus->lastSet() > ctx.stepStartWall)
+    {
+        return opStatus->toNumber() == 0;
+    }
+
+    return elapsed.val >= UBISYS_J1_NO_REPORT_FALLBACK_MS;
+}
+
+/*! DDF write function to calibrate the ubisys J1 / J1-R for a new window covering type.
+
+    { "fn": "ubisys:j1calibrate", "ep": endpoint, "state.timeout": seconds, "change.timeout": seconds }
+
+    - endpoint: the window covering server endpoint (1)
+    - change.timeout: must cover the whole calibration, e.g. 600
+
+    The calibration takes several minutes and is driven by the StateChange of config/windowcoveringtype.
+    Each call performs at most one calibration step, per device progress is kept in _DA_J1CalibrationTable.
+
+    Contract: the function returns false while a calibration is in progress so that the StateChange stays in
+    StateCallFunction and calls it again on the next tick. It returns true only after the final
+    "leave calibration mode" command has been sent, then the StateChange verifies the window covering type.
+
+    Example: "write": {"fn": "ubisys:j1calibrate", "ep": 1, "state.timeout": 5, "change.timeout": 600}
+ */
+static bool writeUbisysJ1Calibration(const Resource *r, const ResourceItem *item, deCONZ::ApsController *apsCtrl, const QVariant &writeParameters)
+{
+    Q_ASSERT(r);
+    Q_ASSERT(item);
+    Q_ASSERT(apsCtrl);
+
+    const auto rParent = r->parentResource() ? r->parentResource() : r;
+    const auto *extAddrItem = rParent->item(RAttrExtAddress);
+
+    if (!extAddrItem)
+    {
+        return false;
+    }
+
+    const uint64_t extAddr = extAddrItem->toNumber();
+
+    const auto type = item->toNumber(); // target value of the StateChange
+
+    if (type < 0 || type > UINT8_MAX)
+    {
+        return false;
+    }
+
+    UbisysJ1CalibrationCtx *ctx = J1GetContext(extAddr);
+
+    if (!ctx)
+    {
+        return false;
+    }
+
+    if (ctx->step != J1StepCleanup && ctx->coveringType != type)
+    {
+        DBG_Printf(DBG_DDF, "ubisys J1 calibration 0x%016llX: restart for type %u\n", (unsigned long long)extAddr, unsigned(type));
+        J1StartContext(ctx, extAddr); // new request replaces running calibration
+    }
+
+    ctx->coveringType = static_cast<uint8_t>(type);
+
+    if (ctx->step == J1StepDone)
+    {
+        // The StateChange called again, the window covering type couldn't be verified.
+        // Don't restart the motor sequence for the lifetime of that StateChange.
+        bool ok = false;
+        int changeTimeout = writeParameters.toMap().value(QLatin1String("change.timeout")).toInt(&ok);
+
+        if (!ok || changeTimeout <= 0)
+        {
+            changeTimeout = UBISYS_J1_DEFAULT_CHANGE_TIMEOUT;
+        }
+
+        if ((deCONZ::steadyTimeRef() - ctx->stepStart).val < int64_t(changeTimeout) * 1000)
+        {
+            return false;
+        }
+
+        J1StartContext(ctx, extAddr);
+    }
+
+    // Write attributes payloads: attribute id (little endian), data type, value (little endian)
+    const QString leaveCalibration = QLatin1String("1700" "18" "00"); // 0x0017 bitmap8 Mode = 0x00
+    const QString enterCalibration = QLatin1String("1700" "18" "02"); // 0x0017 bitmap8 Mode = 0x02 calibration
+    const QString prepare = QString::asprintf("0000" "30" "%02X", ctx->coveringType) + // 0x0000 enum8 WindowCoveringType
+                            QLatin1String("1000" "21" "0000"   // 0x0010 u16 InstalledOpenLimitLift = 0 cm
+                                          "1100" "21" "F000"   // 0x0011 u16 InstalledClosedLimitLift = 240 cm
+                                          "1200" "21" "0000"   // 0x0012 u16 InstalledOpenLimitTilt = 0°
+                                          "1300" "21" "8403"   // 0x0013 u16 InstalledClosedLimitTilt = 90.0°
+                                          "0110" "21" "FFFF"   // 0x1001 u16 LiftToTiltTransitionSteps = invalid
+                                          "0210" "21" "FFFF"   // 0x1002 u16 TotalSteps = invalid
+                                          "0310" "21" "FFFF"   // 0x1003 u16 LiftToTiltTransitionSteps2 = invalid
+                                          "0410" "21" "FFFF"); // 0x1004 u16 TotalSteps2 = invalid
+
+    const auto elapsed = deCONZ::steadyTimeRef() - ctx->stepStart;
+
+    switch (ctx->step)
+    {
+    case J1StepCleanup:
+        if (J1SendZclCommandWrapper(r, item, apsCtrl, writeParameters, UBISYS_J1_CMD_WRITE_ATTRIBUTES, UBISYS_J1_FC_WRITE, nullptr, leaveCalibration))
+        {
+            DBG_Printf(DBG_DDF, "ubisys J1 calibration 0x%016llX: step 0, write Mode = 0x00 (clear calibration mode of a previous run)\n", (unsigned long long)extAddr);
+            J1SetStep(ctx, J1StepPrepare);
+        }
+        break;
+
+    case J1StepPrepare:
+        if (J1SendZclCommandWrapper(r, item, apsCtrl, writeParameters, UBISYS_J1_CMD_WRITE_ATTRIBUTES, UBISYS_J1_FC_WRITE_MFR, UBISYS_J1_MFR_CODE, prepare))
+        {
+            DBG_Printf(DBG_DDF, "ubisys J1 calibration 0x%016llX: step 1, write WindowCoveringType = %u, reset limits and steps (mf 0x10F2)\n", (unsigned long long)extAddr, ctx->coveringType);
+            J1SetStep(ctx, J1StepEnterCalibration);
+        }
+        break;
+
+    case J1StepEnterCalibration:
+        if (J1SendZclCommandWrapper(r, item, apsCtrl, writeParameters, UBISYS_J1_CMD_WRITE_ATTRIBUTES, UBISYS_J1_FC_WRITE, nullptr, enterCalibration))
+        {
+            DBG_Printf(DBG_DDF, "ubisys J1 calibration 0x%016llX: step 2, write Mode = 0x02 (enter calibration mode)\n", (unsigned long long)extAddr);
+            J1SetStep(ctx, J1StepMoveDown);
+        }
+        break;
+
+    case J1StepMoveDown:
+        if (elapsed.val >= 2000 && J1SendZclCommandWrapper(r, item, apsCtrl, writeParameters, UBISYS_J1_CMD_MOVE_DOWN, nullptr, nullptr, QString()))
+        {
+            DBG_Printf(DBG_DDF, "ubisys J1 calibration 0x%016llX: step 3, move down\n", (unsigned long long)extAddr);
+            J1SetStep(ctx, J1StepMoveUp);
+        }
+        break;
+
+    case J1StepMoveUp:
+        if (elapsed.val >= 2000 && J1SendZclCommandWrapper(r, item, apsCtrl, writeParameters, UBISYS_J1_CMD_MOVE_UP, nullptr, nullptr, QString()))
+        {
+            DBG_Printf(DBG_DDF, "ubisys J1 calibration 0x%016llX: step 4, move up (reverse, search upper bound)\n", (unsigned long long)extAddr);
+            J1SetStep(ctx, J1StepSearchLowerBound);
+        }
+        break;
+
+    case J1StepSearchLowerBound:
+        if (J1MotorStopped(r, *ctx, UBISYS_J1_MOTOR_MIN_MS) && J1SendZclCommandWrapper(r, item, apsCtrl, writeParameters, UBISYS_J1_CMD_MOVE_DOWN, nullptr, nullptr, QString()))
+        {
+            DBG_Printf(DBG_DDF, "ubisys J1 calibration 0x%016llX: step 5, upper bound reached, move down (search lower bound)\n", (unsigned long long)extAddr);
+            J1SetStep(ctx, J1StepSearchUpperBound);
+        }
+        break;
+
+    case J1StepSearchUpperBound:
+        if (J1MotorStopped(r, *ctx, UBISYS_J1_MOTOR_MIN_MS) && J1SendZclCommandWrapper(r, item, apsCtrl, writeParameters, UBISYS_J1_CMD_MOVE_UP, nullptr, nullptr, QString()))
+        {
+            DBG_Printf(DBG_DDF, "ubisys J1 calibration 0x%016llX: step 6, lower bound reached, move up (search upper bound)\n", (unsigned long long)extAddr);
+            J1SetStep(ctx, J1StepLeaveCalibration);
+        }
+        break;
+
+    case J1StepLeaveCalibration:
+        if (J1MotorStopped(r, *ctx, UBISYS_J1_MOTOR_MIN_MS) &&
+            J1SendZclCommandWrapper(r, item, apsCtrl, writeParameters, UBISYS_J1_CMD_WRITE_ATTRIBUTES, UBISYS_J1_FC_WRITE, nullptr, leaveCalibration))
+        {
+            DBG_Printf(DBG_DDF, "ubisys J1 calibration 0x%016llX: step 7, upper bound reached, write Mode = 0x00 (leave calibration mode), verify WindowCoveringType = %u\n", (unsigned long long)extAddr, ctx->coveringType);
+            J1SetStep(ctx, J1StepDone);
+            return true;
+        }
+        break;
+
+    default:
+        DBG_Printf(DBG_DDF, "ubisys J1 calibration 0x%016llX: unknown step %u, restart calibration\n", (unsigned long long)extAddr, ctx->step);
+        J1StartContext(ctx, extAddr);
+        break;
+    }
+
+    return false;
+}
+
 ParseFunction_t DA_GetParseFunction(const QVariant &params)
 {
     ParseFunction_t result = nullptr;
@@ -2100,13 +2476,14 @@ WriteFunction_t DA_GetWriteFunction(const QVariant &params)
 {
     WriteFunction_t result = nullptr;
 
-    const std::array<WriteFunction, 5> functions =
+    const std::array<WriteFunction, 6> functions =
     {
         WriteFunction(QLatin1String("zcl"), 1, writeZclAttribute), // Deprecated
         WriteFunction(QLatin1String("zcl:attr"), 1, writeZclAttribute),
         WriteFunction(QLatin1String("zcl:cmd"), 1, writeZclCommand),
         WriteFunction(QLatin1String("tuya"), 1, writeTuyaData),
-		WriteFunction(QLatin1String("cover:openclose"), 1, writeCoverCommand)
+		WriteFunction(QLatin1String("cover:openclose"), 1, writeCoverCommand),
+        WriteFunction(QLatin1String("ubisys:j1calibrate"), 1, writeUbisysJ1Calibration)
     };
 
     QString fnName;
