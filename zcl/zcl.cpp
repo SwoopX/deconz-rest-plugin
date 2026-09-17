@@ -184,7 +184,7 @@ ZCL_Result ZCL_WriteAttribute(const ZCL_Param &param, quint64 extAddress, quint1
 }
 
 
-ZCL_Result ZCL_SendCommand(const ZCL_Param &param, quint64 extAddress, quint16 nwkAddress, deCONZ::ApsController *apsCtrl, std::vector<uint8_t> *payload)
+ZCL_Result ZCL_SendCommand(const ZCL_Param &param, quint64 extAddress, quint16 nwkAddress, deCONZ::ApsController *apsCtrl, std::vector<uint8_t> *payload, bool ackRequest)
 {
     ZCL_Result result{};
 
@@ -198,6 +198,11 @@ ZCL_Result ZCL_SendCommand(const ZCL_Param &param, quint64 extAddress, quint16 n
     req.setClusterId(param.clusterId);
     req.setProfileId(HA_PROFILE_ID);
     req.setSrcEndpoint(0x01); // todo dynamic
+
+    if (ackRequest)
+    {
+        req.setTxOptions(deCONZ::ApsTxAcknowledgedTransmission);
+    }
 
     uint fcDirection = deCONZ::ZclFCDirectionClientToServer;
     deCONZ::ZclFrame zclFrame;

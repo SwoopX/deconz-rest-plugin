@@ -1880,8 +1880,11 @@ bool writeZclAttribute(const Resource *r, const ResourceItem *item, deCONZ::ApsC
     - expression: (optional) to transform the item value to the command payload as hex string value
 
     Example: "read": {"fn": "zcl:cmd", "ep": "0x0b", "cl": "0x0000", "mf": "0x100b", "cmd": "0xc0", "eval": "'002d00000040'"}
+
+    \param ackRequest - true to request APS acknowledged transmission, false to send unacknowledged
  */
-static DA_ReadResult sendZclCommand(const Resource *r, const ResourceItem *item, deCONZ::ApsController *apsCtrl, const QVariant &cmdParameters)
+static DA_ReadResult sendZclCommand(const Resource *r, const ResourceItem *item, deCONZ::ApsController *apsCtrl, const QVariant &cmdParameters,
+                                    bool ackRequest)
 {
     Q_ASSERT(r);
     Q_ASSERT(item);
@@ -1947,7 +1950,7 @@ static DA_ReadResult sendZclCommand(const Resource *r, const ResourceItem *item,
         }
     }
 
-    const auto zclResult = ZCL_SendCommand(param, extAddr->toNumber(), nwkAddr->toNumber(), apsCtrl, &payload);
+    const auto zclResult = ZCL_SendCommand(param, extAddr->toNumber(), nwkAddr->toNumber(), apsCtrl, &payload, ackRequest);
 
     result.isEnqueued = zclResult.isEnqueued;
     result.apsReqId = zclResult.apsReqId;
@@ -1956,6 +1959,18 @@ static DA_ReadResult sendZclCommand(const Resource *r, const ResourceItem *item,
     result.ignoreResponseSequenceNumber = param.ignoreResponseSeq == 1;
 
     return result;
+}
+
+/*! Overload to send a cluster-specific ZCL command without APS acknowledged transmission.
+
+    This is the variant used as ReadFunction_t and by DDF related functions.
+
+    Note: don't give \p ackRequest of the function above a default value, a default argument
+    together with this overload makes calls with four arguments ambiguous.
+ */
+static DA_ReadResult sendZclCommand(const Resource *r, const ResourceItem *item, deCONZ::ApsController *apsCtrl, const QVariant &cmdParameters)
+{
+    return sendZclCommand(r, item, apsCtrl, cmdParameters, false);
 }
 
 /*! A generic function to send a cluster-specific ZCL command.
@@ -2055,9 +2070,11 @@ bool writeCoverCommand(const Resource *r, const ResourceItem *item, deCONZ::ApsC
     - Step 1 and 2 are sent as one manufacturer specific write attributes command (J1StepPrepare).
     - Step 4 sends no "stop", "move up" 2 seconds after "move down" reverses the motor (as the legacy code did).
     - Step 8 (tilt transition steps) is not handled, these can be set via config/ubisys_j1_lifttotilttransitionsteps(2).
-    - All frames are sent via writeZclCommand() with crafted parameters. ZCL_SendCommand() doesn't use APS acknowledged
-      transmission, a lost frame advances the step anyway. A lost preparation frame results in a failed
-      verification of config/windowcoveringtype and a StateChange timeout.
+    - All frames are sent via sendZclCommand() with crafted parameters and APS acknowledged transmission, so that
+      lost frames are retried by the stack. A frame which can't be delivered at all still advances the step, a lost
+      preparation frame results in a failed verification of config/windowcoveringtype and a StateChange timeout.
+    - A step is only carried out when no APS request of the device is unconfirmed, so that a retransmission
+      can't arrive after the command of the following step.
     - Motor stop is detected via the state/operationalstatus item which must be on the same sub-device
       as config/windowcoveringtype, so that its attribute reports tick the StateChange.
  */
@@ -2156,7 +2173,7 @@ static UbisysJ1CalibrationCtx *J1GetContext(uint64_t extAddr)
     return freeCtx;
 }
 
-/*! Sends a command to the window covering cluster by crafting parameters for writeZclCommand().
+/*! Sends a command to the window covering cluster by crafting parameters for sendZclCommand().
 
     \param writeParameters - DDF write parameters, "ep" is forwarded (default 1) since \p r is the switch
                              sub-device (endpoint 0x02) while the window covering server is on endpoint 0x01
@@ -2165,6 +2182,9 @@ static UbisysJ1CalibrationCtx *J1GetContext(uint64_t extAddr)
                 must include manufacturer specific bit 0x04 when \p mf is set
     \param mf - manufacturer code or nullptr
     \param payloadHex - ZCL payload as hex string, empty for no payload
+
+    The commands are sent with APS acknowledged transmission, so that lost frames are retried by the stack.
+
     \returns true if the request was enqueued.
  */
 static bool J1SendZclCommandWrapper(const Resource *r, const ResourceItem *item, deCONZ::ApsController *apsCtrl, const QVariant &writeParameters,
@@ -2190,7 +2210,7 @@ static bool J1SendZclCommandWrapper(const Resource *r, const ResourceItem *item,
         params[QLatin1String("eval")] = QString(QLatin1String("'%1'")).arg(payloadHex); // JS string literal
     }
 
-    return writeZclCommand(r, item, apsCtrl, params);
+    return sendZclCommand(r, item, apsCtrl, params, true).isEnqueued;
 }
 
 /*! Checks if the motor has stopped after the command of the current step.
@@ -2292,6 +2312,13 @@ static bool writeUbisysJ1Calibration(const Resource *r, const ResourceItem *item
         }
 
         J1StartContext(ctx, extAddr);
+    }
+
+    if (DA_ApsUnconfirmedRequestsForExtAddress(extAddr) != 0)
+    {
+        // Wait for the confirm of the previous step. The commands are sent with APS acknowledged
+        // transmission, a retransmission must not arrive after the command of the next step.
+        return false;
     }
 
     // Write attributes payloads: attribute id (little endian), data type, value (little endian)
