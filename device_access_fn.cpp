@@ -2624,12 +2624,12 @@ WriteFunction_t DA_GetWriteFunction(const QVariant &params)
 
     const std::array<WriteFunction, 6> functions =
     {
-        WriteFunction(QLatin1String("zcl"), 1, writeZclAttribute), // Deprecated
-        WriteFunction(QLatin1String("zcl:attr"), 1, writeZclAttribute),
-        WriteFunction(QLatin1String("zcl:cmd"), 1, writeZclCommand),
-        WriteFunction(QLatin1String("tuya"), 1, writeTuyaData),
-		WriteFunction(QLatin1String("cover:openclose"), 1, writeCoverCommand),
-        WriteFunction(QLatin1String("ubisys:j1calibrate"), 1, writeUbisysJ1Calibration)
+        WriteFunction("zcl", 1, writeZclAttribute), // Deprecated
+        WriteFunction("zcl:attr", 1, writeZclAttribute),
+        WriteFunction("zcl:cmd", 1, writeZclCommand),
+        WriteFunction("tuya", 1, writeTuyaData),
+        WriteFunction("cover:openclose", 1, writeCoverCommand),
+        WriteFunction("ubisys:j1calibrate", 1, writeUbisysJ1Calibration)
     };
 
     std::string fnName;
